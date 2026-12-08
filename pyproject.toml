@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pointwise-store"
+version = "1.0.0"
+description = "热区/只读冷区/补丁表的点式分片交接小库：两种可比较切法、交叠恢复与归属重放"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools]
+packages = ["pointwise_store"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-q"
+
+[tool.unittest]
+# 运行方式：python3 -m unittest discover -s tests -v

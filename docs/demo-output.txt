@@ -1,0 +1,134 @@
+pointwise_store 演示：热区 / 只读冷区 / 补丁表的点式交接
+==============================================================================
+剧本：时间分区 P-hour = [0,60) 交接给只读冷区；60 以上为新时间范围
+------------------------------------------------------------------------------
+write_idkey        ts op      author    value   归属阶段
+w-01    temp-1     10 put     writer-A  100.0   交接前热区 g1 基础写
+w-02    temp-1     20 put     writer-A  101.0   交接前热区 g1 基础写
+w-03    temp-2     15 put     writer-A  50.0    交接前热区 g1 基础写
+w-04    temp-2     45 put     writer-A  51.0    交接前热区 g1 基础写
+w-05    temp-1     70 put     writer-A  102.0   交接前热区 g1 基础写
+w-06    temp-1     30 put     writer-A  102.6   迟到记录（ts 在 P 内，入库晚）
+w-07    temp-2     55 put     writer-A  52.0    迟到记录（ts 在 P 内，入库晚）
+w-11    hum-1      90 put     writer-C  40.0    停写窗口被拒、恢复后重试（新范围）
+w-08    temp-1     20 correct writer-B  101.5   交接后更正 → 补丁表（target=w-02）
+w-09    temp-3      5 put     writer-A  9.0     交接后迟到新行 → 补丁表
+w-10    temp-1     80 put     writer-A  103.0   原写端重启 + 补丁先提交后的新写（g2）
+（另：重启端 outbox 会重投 w-07，同 write_id 幂等去重）
+
+=== 两种切法对比（同一剧本） ===
+[停写切法] 停写窗口步数=7 被拒尝试=1 重试=['w-11'] 冷段捕获=6 追平=[] 确认迟到=['w-06', 'w-07']
+[并行切法] 停写步数=0 被拒=0 快照捕获=4 追平=['w-06', 'w-07'] 确认迟到=['w-06', 'w-07']
+写事实集合一致: True
+时间片读等价: {'P[0,60)': True, 'new[60,120)': True, '[0,120)': True, 'temp-1@P[0,60)': True}
+全部完整性校验通过: True
+  归属差异 w-11: 停写=hot:g2 / 并行=hot:g1 —— w-11 是新范围(ts=90)写：停写切法中它在闸门关闭时被拒、开闸并完成代际轮换后才重试，故落在新代际 g2；并行切法中它在建段期间直接提交，发布轮换前留在 g1（封存代际仍可读）。两种切法下它都属于热区层，时间片读取均不缺不重。
+  · 两种切法对交接分区 [0,60) 的 6 笔写（w-01..w-04,w-06,w-07）最终归属均为 cold:c-P-hour-1；
+  · 交接后 w-08（更正 w-02）与 w-09（迟到新行）在两种切法下均为 patch-1/patch-2；
+  · w-07 的重启重投在两条路径都被 write_id 幂等去重。
+
+==============================================================================
+重放归属表（并行切法全量 11 个 write_id）
+------------------------------------------------------------------------------
+共重放 11 笔写，逐笔归属（含迁移链解释）：
+  ● w-01  temp-1@t=10  put by writer-A value=100.0
+      最终归属: cold:c-P-hour-1
+      解释: w-01（新行，key=temp-1, ts=10, 作者 writer-A，标记=normal）最终归属只读冷段 c-P-hour-1；迁移链：提交→hot:g1 → hot:g1→cold:c-P-hour-1
+  ● w-02  temp-1@t=20  put by writer-A value=101.0
+      最终归属: cold:c-P-hour-1
+      解释: w-02（新行，key=temp-1, ts=20, 作者 writer-A，标记=normal）最终归属只读冷段 c-P-hour-1；迁移链：提交→hot:g1 → hot:g1→cold:c-P-hour-1
+  ● w-03  temp-2@t=15  put by writer-A value=50.0
+      最终归属: cold:c-P-hour-1
+      解释: w-03（新行，key=temp-2, ts=15, 作者 writer-A，标记=normal）最终归属只读冷段 c-P-hour-1；迁移链：提交→hot:g1 → hot:g1→cold:c-P-hour-1
+  ● w-04  temp-2@t=45  put by writer-A value=51.0
+      最终归属: cold:c-P-hour-1
+      解释: w-04（新行，key=temp-2, ts=45, 作者 writer-A，标记=normal）最终归属只读冷段 c-P-hour-1；迁移链：提交→hot:g1 → hot:g1→cold:c-P-hour-1
+  ● w-05  temp-1@t=70  put by writer-A value=102.0
+      最终归属: hot:g1
+      解释: w-05（新行，key=temp-1, ts=70, 作者 writer-A，标记=normal）最终留在热区代际 g1；迁移链：提交→hot:g1
+  ● w-06  temp-1@t=30  put by writer-A value=102.6
+      最终归属: cold:c-P-hour-1
+      解释: w-06（新行，key=temp-1, ts=30, 作者 writer-A，标记=late）最终归属只读冷段 c-P-hour-1；迁移链：提交→hot:g1 → 追平并入 c-P-hour-1 → 冷区确认迟到 c-P-hour-1 → hot:g1→cold:c-P-hour-1
+  ● w-07  temp-2@t=55  put by writer-A value=52.0
+      最终归属: cold:c-P-hour-1
+      解释: w-07（新行，key=temp-2, ts=55, 作者 writer-A，标记=late）最终归属只读冷段 c-P-hour-1；迁移链：提交→hot:g1 → 追平并入 c-P-hour-1 → 冷区确认迟到 c-P-hour-1 → hot:g1→cold:c-P-hour-1 → 重投幂等命中→cold:c-P-hour-1
+  ● w-11  hum-1@t=90  put by writer-C value=40.0
+      最终归属: hot:g1
+      解释: w-11（新行，key=hum-1, ts=90, 作者 writer-C，标记=normal）最终留在热区代际 g1；迁移链：提交→hot:g1
+  ● w-08  temp-1@t=20  correct by writer-B value=101.5
+      最终归属: patch:patch-1
+      解释: w-08（更正，key=temp-1, ts=20, 作者 writer-B，标记=correction）交接后进入补丁表 patch-1（post_handover_correction，先提交先可见）；迁移链：提交→patch:patch-1
+  ● w-09  temp-3@t=5  put by writer-A value=9.0
+      最终归属: patch:patch-2
+      解释: w-09（新行，key=temp-3, ts=5, 作者 writer-A，标记=late,post-handover）交接后进入补丁表 patch-2（post_handover_late，先提交先可见）；迁移链：提交→patch:patch-2
+  ● w-10  temp-1@t=80  put by writer-A value=103.0
+      最终归属: hot:g2
+      解释: w-10（新行，key=temp-1, ts=80, 作者 writer-A，标记=normal）最终留在热区代际 g2；迁移链：提交→hot:g2
+
+==============================================================================
+时间片读演示（并行切法产物，统一路由 + 更正折叠）
+------------------------------------------------------------------------------
+读切片 [0,60)：原始写事实 8 笔（去重后），有效点行 7 行，异常 0
+  row temp-3    ts=5   value=9.0      base=w-09 贡献=w-09 归属=patch:patch-2
+  row temp-1    ts=10  value=100.0    base=w-01 贡献=w-01 归属=cold:c-P-hour-1
+  row temp-2    ts=15  value=50.0     base=w-03 贡献=w-03 归属=cold:c-P-hour-1
+  row temp-1    ts=20  value=101.5    base=w-02 贡献=w-02,w-08 归属=cold:c-P-hour-1|patch:patch-1  ← 被 w-08 更正
+  row temp-1    ts=30  value=102.6    base=w-06 贡献=w-06 归属=cold:c-P-hour-1
+  row temp-2    ts=45  value=51.0     base=w-04 贡献=w-04 归属=cold:c-P-hour-1
+  row temp-2    ts=55  value=52.0     base=w-07 贡献=w-07 归属=cold:c-P-hour-1
+
+老句柄对照：句柄绑定 g1（交接后封存）
+  受管统一读法 read_slice([0,60))：看到 8 笔写 （cold + patch + hot 全路由，含补丁 w-08/w-09）
+  严格模式 strict=True：StaleHandleError raised = True
+  朴素旧热对象扫描 legacy_hot_scan：仅 6 笔 ['w-01', 'w-02', 'w-03', 'w-04', 'w-06', 'w-07']（跟随冷段指针但看不到补丁 → 必须走统一路由/刷新）
+  routing: handle h-1 绑定的 hot:g1 已封存，其分区数据已迁往 cold:c-P-hour-1；统一路由为 cold+patch+active hot:g2
+
+==============================================================================
+三件事交叠：冷区确认迟到 × 补丁先提交 × 原写端重启
+------------------------------------------------------------------------------
+[确定性交错脚本] 步骤序（index:actor/phase）：
+  00:setup/initial-writes
+  01:setup/initial-writes
+  02:setup/initial-writes
+  03:setup/initial-writes
+  04:setup/initial-writes
+  05:cold/build
+  06:restart/restart-begin
+  07:restart/outbox-replay
+  08:restart/outbox-replay
+  09:cold/catchup
+  10:cold/confirm-late
+  11:patch/prepare
+  12:cold/publish
+  13:patch/commit-first
+  14:patch/commit
+  15:restart/redeliver-dedup
+  16:restart/stale-handle
+  17:restart/handle-refresh
+  18:restart/resume-write
+actor 步序区间: {'setup': '[0,4]', 'cold': '[5,12]', 'restart': '[6,18]', 'patch': '[11,14]'} → 三者交叠: True
+顺序/幂等校验：
+  [PASS] patch-w-08-committed-before-restart-w-10: 补丁 w-08(seq=8) 先于重启端新写 w-10(seq=10) 提交
+  [PASS] w-07-redelivery-dedup-to-cold: 重启 outbox 重投 w-07 被 write_id 幂等去重，最终归属冷段 c-P-hour-1
+  [PASS] correction-w-08-in-patch-table: patch:patch-1
+  [PASS] late-w-09-in-patch-table: patch:patch-2
+  [PASS] restart-w-10-in-new-hot-generation: hot:g2
+  [PASS] 切片 P[0,60): expected=8 observed=8 visible=7
+  [PASS] 切片 new[60,120): expected=2 observed=2 visible=2
+  [PASS] 切片 [0,120): expected=10 observed=10 visible=9
+
+[真实线程版] 三线程 + Event 协调：
+  线程墙钟活跃区间(ms，相对追踪起点): {'setup': (0.03, 0.12), 'cold': (0.4, 0.85), 'restart': (0.63, 1.27), 'patch': (1.1, 1.13)}
+  脚本步序仍交错: True ；线程错误: 无
+  确定性版 vs 线程版最终归属差异: 无（完全一致）
+
+==============================================================================
+日志落盘 + 全新重放（不依赖在线内存态）
+------------------------------------------------------------------------------
+  日志: /tmp/pointwise-demo-a4ibdk9f/journal.jsonl
+  事件数=33 重放出写=11 归属行=11 归属冲突=无
+  重放投影中切片 [0,60) 的 write_id 集合（8 笔）: ['w-01', 'w-02', 'w-03', 'w-04', 'w-06', 'w-07', 'w-08', 'w-09']
+  落盘重放与在线状态笔数一致: True
+
+==============================================================================
+ALL CHECKS PASSED ✅  不缺行、不双计、每笔写归属可解释、两种切法等价可比。
